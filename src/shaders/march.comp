@@ -1,0 +1,308 @@
+#version 450
+
+#define SS_SAMPLE_COUNT 4
+
+#define MANDELBULB_MAX_IT 5
+#define AMBIENT_LIGHT_INTENS 0.3
+#define RAYREC_LEVEL 2
+#define AO_STEPS_COUNT 6
+#define AO_STEP 0.03
+#define HIT_THRESHOLD 5e-4
+
+struct Material {
+  vec3 diffuseCoef;
+  float phongExp;
+  vec3 specularCoef;
+};
+
+struct PointLight {
+  vec3 position;
+  float intens;
+};
+
+struct Sphere {
+  vec3 center;
+  float radius;
+  Material shadeInfo;
+};
+
+struct Mandelbulb {
+  vec3 center;
+  float power;
+  Material shadeInfo;
+};
+
+struct VisibleBoxSide {
+  vec3 axis;
+  float size;
+};
+
+struct VisibleBox {
+  mat4 m;
+  Material shadeInfo;
+};
+
+struct BoundingBox {
+  vec3 ur, bl;
+};
+
+struct CameraFrame {
+  vec3 viewpoint, u, v, w;
+  float fovScale;
+};
+
+#define MAX_POINLIGHTS_COUNT 10
+#define MAX_SPHERES_COUNT 10
+#define MAX_VISIBLE_BOXES_COUNT 10
+#define MAX_MANDELBULBS_COUNT 10
+
+layout (local_size_x=16, local_size_y=16, local_size_z=1) in;
+
+layout(constant_id=0) const uint gPointLightsCount=1;
+layout(constant_id=1) const uint gSpheresCount=1;
+layout(constant_id=2) const uint gVisibleBoxesCount=1;
+layout(constant_id=3) const uint gMandelbulbsCount=1;
+
+layout(std140, set=0, binding=0) readonly uniform AllUniforms {
+  PointLight gPointLights[MAX_POINLIGHTS_COUNT];
+  Sphere gSpheres[MAX_SPHERES_COUNT];
+  VisibleBox gVisibleBoxes[MAX_VISIBLE_BOXES_COUNT];
+  Mandelbulb gMandelbulbs[MAX_MANDELBULBS_COUNT];
+  BoundingBox gSceneBB;
+  CameraFrame gCamera;
+};
+
+layout(set=0, binding=1, rgba8) writeonly uniform image2D resultImage;
+
+struct Ray {
+  vec3 point, direction;
+};
+
+float EstimateDist4Sphere(in const vec3 point, in const Sphere sph) {
+  return length(point-sph.center)-sph.radius;
+}
+
+float EstimateDist4Mandelbulb(in const vec3 point, in const Mandelbulb mbulb) {
+  const int power=8;
+  const float bailout=2.0f;
+  vec3 zVal=point-mbulb.center;
+  float R=0.0f, derivativeR=1.0f, phi, theta;
+  for (uint it=0; it<MANDELBULB_MAX_IT; ++it) {
+    R=length(zVal);
+    if (R>bailout) break;
+    phi=atan(zVal.y, zVal.x);
+    theta=acos(zVal.z/R);
+    derivativeR=power*pow(R, power-1.0f)*derivativeR+1.0f;
+    R=pow(R, power);
+    phi*=power;
+    theta*=power;
+    zVal.x=R*sin(theta)*cos(phi);
+    zVal.y=R*sin(theta)*sin(phi);
+    zVal.z=R*cos(theta);
+    zVal+=point-mbulb.center;
+  }
+  return 0.5f*log(R)*R/derivativeR;
+}
+
+float EstimateDist4VisibleBox(in const vec3 point, in const VisibleBox vbox) {
+  vec3 newP=(vec4(point, 1.0f)*vbox.m).xyz;
+  vec3 q=abs(newP)-vec3(vbox.m[3][0], vbox.m[3][1], vbox.m[3][2]);
+  return length(max(q, 0.0f))+min(max(q.x, max(q.y, q.z)), 0.0f);
+}
+
+#define COMPUTE_NORMAL(res, p, surface, ed_func) { \
+  const float derivativeEps=1e-4f; \
+  float x1, x2, y1, y2, z1, z2; \
+  x1=ed_func(p+vec3(derivativeEps, 0.0f, 0.0f), surface); \
+  x2=ed_func(p-vec3(derivativeEps, 0.0f, 0.0f), surface); \
+  y1=ed_func(p+vec3(0.0f, derivativeEps, 0.0f), surface); \
+  y2=ed_func(p-vec3(0.0f, derivativeEps, 0.0f), surface); \
+  z1=ed_func(p+vec3(0.0f, 0.0f, derivativeEps), surface); \
+  z2=ed_func(p-vec3(0.0f, 0.0f, derivativeEps), surface); \
+  res=normalize(vec3(x1-x2, y1-y2, z1-z2)/(2.0f*derivativeEps)); \
+}
+
+float ComputeSceneDist(in const vec3 point, out uvec2 nearestIdx) {
+  float resultDist=length(gSceneBB.ur-gSceneBB.bl);
+  
+  for (uint sphI=0; sphI<gSpheresCount; ++sphI) {
+    float newDist=EstimateDist4Sphere(point, gSpheres[sphI]);
+    if (newDist<resultDist) {
+      nearestIdx=uvec2(1, sphI);
+      resultDist=newDist;
+    }
+  }
+  
+  for (uint vboxI=0; vboxI<gVisibleBoxesCount; ++vboxI) {
+    float newDist=EstimateDist4VisibleBox(point, gVisibleBoxes[vboxI]);
+    if (newDist<resultDist) {
+      nearestIdx=uvec2(2, vboxI);
+      resultDist=newDist;
+    }
+  }
+  
+  for (uint mbulbI=0; mbulbI<gMandelbulbsCount; ++mbulbI) {
+    float newDist=EstimateDist4Mandelbulb(point, gMandelbulbs[mbulbI]);
+    if (newDist<resultDist) {
+      nearestIdx=uvec2(3, mbulbI);
+      resultDist=newDist;
+    }
+  }
+
+  return resultDist;
+}
+
+void main() {
+  int resultImgWidth=imageSize(resultImage).x,
+       resultImgHeight=imageSize(resultImage).y;
+  
+  if (gl_GlobalInvocationID.x>=resultImgWidth ||
+      gl_GlobalInvocationID.y>=resultImgHeight)
+    return;
+  
+  vec3 resultColor=vec3(0.0f, 0.0f, 0.0f), rayDirections[SS_SAMPLE_COUNT];
+  {
+  float vSide=gCamera.fovScale,
+        hSide=float(resultImgWidth)/float(resultImgHeight)*vSide,
+        pixelSize=2.0f*vSide/float(resultImgHeight);
+  
+  vec3 centerDirection=-1.0f*gCamera.w+
+                       (-vSide+(gl_GlobalInvocationID.y+0.5f)*pixelSize)*
+                          gCamera.v+
+                       (-hSide+(gl_GlobalInvocationID.x+0.5f)*pixelSize)*
+                          gCamera.u;
+          
+  rayDirections[0]=centerDirection+(0.25f*pixelSize)*gCamera.v+
+                      (0.25f*pixelSize)*gCamera.u;
+  rayDirections[1]=centerDirection+(0.25f*pixelSize)*gCamera.v+
+                      (-0.25f*pixelSize)*gCamera.u;
+  rayDirections[2]=centerDirection+(-0.25f*pixelSize)*gCamera.v+
+                      (0.25f*pixelSize)*gCamera.u;
+  rayDirections[3]=centerDirection+(-0.25f*pixelSize)*gCamera.v+
+                      (-0.25f*pixelSize)*gCamera.u;
+  }
+  
+  for (uint sampleI=0; sampleI<SS_SAMPLE_COUNT; ++sampleI) {
+    float lArg=HIT_THRESHOLD;
+    Ray colorRay=Ray(gCamera.viewpoint, normalize(rayDirections[sampleI]));
+    vec3 mirrorCoef=vec3(1.0f, 1.0f, 1.0f);
+    for (uint rayI=0; rayI<RAYREC_LEVEL; ++rayI) {
+      vec3 hitPoint;
+      uvec2 hitIdx;
+      {
+      
+      float rArg;
+      {
+      vec3 C1=(gSceneBB.ur-colorRay.point)/colorRay.direction,
+           C2=(gSceneBB.bl-colorRay.point)/colorRay.direction;
+      float args[6]=float[6](C1.x, C1.y, C1.z, C2.x, C2.y, C2.z);
+      rArg=length(gSceneBB.ur-gSceneBB.bl);
+      for (uint i=0; i<6; ++i)
+        if (args[i]>0.0f && args[i]<rArg)
+          rArg=args[i];
+      }
+      
+      bool hit=false;
+      do {
+        hitPoint=colorRay.point+lArg*colorRay.direction;
+        float minDist=ComputeSceneDist(hitPoint, hitIdx);
+        hit=minDist<HIT_THRESHOLD;
+        lArg+=minDist;
+      } while (!hit && lArg<rArg);
+      if (!hit) break;
+      }
+      
+      vec3 hitNormal;
+      Material shadeInfo;
+      switch (hitIdx.x) {
+        case 1:
+          COMPUTE_NORMAL(hitNormal, hitPoint, gSpheres[hitIdx.y],
+                         EstimateDist4Sphere);
+          shadeInfo=gSpheres[hitIdx.y].shadeInfo;
+          break;
+        case 2:
+          COMPUTE_NORMAL(hitNormal, hitPoint, gVisibleBoxes[hitIdx.y],
+                         EstimateDist4VisibleBox);
+          shadeInfo=gVisibleBoxes[hitIdx.y].shadeInfo;
+          break;
+        case 3:
+          COMPUTE_NORMAL(hitNormal, hitPoint, gMandelbulbs[hitIdx.y],
+                         EstimateDist4Mandelbulb);
+          shadeInfo=gMandelbulbs[hitIdx.y].shadeInfo;
+          break;
+      }
+
+      // Computing shade of pixel
+      {
+      float totalDiffuse=0.0, totalSpecular=0.0;
+      for (uint lightI=0; lightI<gPointLightsCount; ++lightI) {
+        float shadowAttenuation=1.0f;
+        {
+        Ray shadowRay=Ray(gPointLights[lightI].position,
+                          hitPoint-gPointLights[lightI].position);
+        float minDist=0.0f, shadowRayLArg=HIT_THRESHOLD,
+                       shadowRayRArg=length(shadowRay.direction);
+        shadowRay.direction/=shadowRayRArg;
+        
+        uvec2 occluderIdx;
+        do {
+          minDist=ComputeSceneDist(
+                      shadowRay.point+(shadowRayLArg+=minDist)*
+                                      shadowRay.direction,
+                      occluderIdx);
+          if (occluderIdx!=hitIdx)
+            shadowAttenuation=min(shadowAttenuation, 16*minDist/shadowRayLArg);
+        } while (minDist>=HIT_THRESHOLD);
+
+        float diffuseCos=dot(hitNormal, -shadowRay.direction);
+
+        if (shadowRayRArg-shadowRayLArg<HIT_THRESHOLD*(1+35/(1+diffuseCos))) {
+          vec3 L=-shadowRay.direction;
+          float specularCos=dot(normalize(-1.0f*rayDirections[sampleI]+L),
+                                hitNormal);
+          totalDiffuse+=shadowAttenuation*gPointLights[lightI].intens*
+                        max(0.0, diffuseCos);
+          totalSpecular+=shadowAttenuation*gPointLights[lightI].intens*
+                         pow(max(specularCos, 0.0), shadeInfo.phongExp);
+        }
+        }
+      }
+
+      // Computing ambient occlusion
+      float AOCoef=0.0;
+      {
+      Ray normalRay=Ray(hitPoint, hitNormal);
+      float dist2Surf;
+      uint AOStepI=0;
+      do {
+        ++AOStepI;
+        uvec2 surfIdx;
+        dist2Surf=ComputeSceneDist(normalRay.point+
+                                      AOStepI*AO_STEP*normalRay.direction,
+                                   surfIdx);
+        AOCoef+=dist2Surf;
+      } while (AOStepI<AO_STEPS_COUNT && dist2Surf>=HIT_THRESHOLD);
+      AOCoef=clamp(AOCoef/(AO_STEP*AO_STEPS_COUNT), 0.0, 1.0);
+      }
+      
+      resultColor+=AOCoef*mirrorCoef*
+                   ((totalDiffuse+AMBIENT_LIGHT_INTENS)*shadeInfo.diffuseCoef+
+                     totalSpecular*shadeInfo.specularCoef);
+      if (length(shadeInfo.specularCoef)<1e-3)
+        break;
+      else {
+        colorRay=Ray(hitPoint,
+                     colorRay.direction-2*dot(colorRay.direction, hitNormal)*
+                                          hitNormal);
+        lArg=1e-3;
+        mirrorCoef=shadeInfo.specularCoef;
+      }
+      
+      }
+    }
+  }
+  
+  resultColor/=4.0;
+  imageStore(resultImage, ivec2(gl_GlobalInvocationID.xy),
+             vec4(resultColor, 1.0));
+}
